@@ -23,6 +23,7 @@ from .api import (
     get_user_tag_reader,
 )
 from .core_api import (
+    TRIGGER_TAG_TYPE_NAME,
     build_downloaded_at_utc,
     clear_preferred_translation,
     convert_tags,
@@ -37,6 +38,7 @@ from .core_api import (
     get_tag_formats,
     get_unknown_type_tags,
     initialize_databases,
+    is_trigger_tag,
     list_tag_categories,
     list_tag_category_namespaces,
     needs_manual_refinement,
@@ -79,6 +81,7 @@ MergedTagReader = TagReaderProtocol
 get_default_reader = get_tag_reader
 
 __all__ = [
+    "TRIGGER_TAG_TYPE_NAME",
     "ApprovedDbFeedback",
     "DbFeedbackProposal",
     "LocalFeedbackApplicationRecord",
@@ -121,6 +124,7 @@ __all__ = [
     "initialize_databases",
     "initialize_tag_cleaner",
     "initialize_tag_searcher",
+    "is_trigger_tag",
     "list_local_feedback_applications",
     "list_tag_categories",
     "list_tag_category_namespaces",

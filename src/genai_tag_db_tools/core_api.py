@@ -41,6 +41,16 @@ from genai_tag_db_tools.models import (
 )
 from genai_tag_db_tools.utils.cleanup_str import TagCleaner
 
+TRIGGER_TAG_TYPE_NAME = "trigger"
+"""LoRA のトリガーワードなど、学習用に作った語を表すタグ type 名 (LoRAIro #1747)。
+
+Danbooru 系のタグ DB には存在しない造語のため、どの format にも status が無く
+type も ``unknown`` になりやすい。この type が付いたタグは「既存 DB に無い語」
+であることが利用者の意図どおりなので、``missing_format_status`` と
+``unknown_type`` の見直し理由を付けない。既存の全 format の type 名
+(``general`` / ``unknown`` / ``meta`` 等) と衝突しない名前を使う。
+"""
+
 _REFINEMENT_REASON_MESSAGES = {
     "empty_normalized_tag": "正規化後のタグが空です。",
     "normalization_changes_tag": "既存の正規化でタグ表記が変わります。",
@@ -508,6 +518,34 @@ def _tag_scope(tag_id: int) -> str:
     return "user" if tag_id >= USER_TAG_ID_OFFSET else "base"
 
 
+def is_trigger_tag(repo: MergedTagReader | None, tag_id: int) -> bool:
+    """タグがいずれかの format で ``TRIGGER_TAG_TYPE_NAME`` の type を持つかを返す (LoRAIro #1747)。
+
+    ユーザー DB の status/type patch を反映した ``list_tag_statuses`` を全 format 分見て、
+    どれか 1 つでも type 名が ``TRIGGER_TAG_TYPE_NAME`` なら True。評価 format
+    (例: ``danbooru``) に status が無くても、別 format (例: ``Lorairo``) で
+    トリガーワードとして登録されていれば True になる。
+
+    Args:
+        repo: overlay 済みの reader。None や必要メソッドを持たない reader では False。
+        tag_id: 判定するタグ ID。
+
+    Returns:
+        トリガーワードとして登録されていれば True。
+    """
+    if repo is None:
+        return False
+    if not hasattr(repo, "list_tag_statuses") or not hasattr(repo, "get_type_name_by_format_type_id"):
+        return False
+    for status in repo.list_tag_statuses(tag_id):
+        if status.tag_id != tag_id:
+            continue
+        type_name = repo.get_type_name_by_format_type_id(status.format_id, status.type_id)
+        if isinstance(type_name, str) and type_name.lower() == TRIGGER_TAG_TYPE_NAME:
+            return True
+    return False
+
+
 def _resolve_recommendation_format_id(repo: MergedTagReader, format_name: str) -> int | None:
     try:
         format_id = repo.get_format_id(format_name)
@@ -874,6 +912,15 @@ def _recommend_from_db(
             )
         status = repo.get_tag_status(row["tag_id"], format_id)
         if status is None:
+            if is_trigger_tag(repo, row["tag_id"]):
+                # トリガーワードは既存 DB に無い造語なので、評価 format の status 欠落は
+                # 見直し理由にしない (LoRAIro #1747)。
+                return RefinementRecommendation(
+                    source_tag=source_tag,
+                    normalized_tag=normalized_tag,
+                    needs_refinement=False,
+                    score=0.0,
+                )
             reasons = [_refinement_reason("missing_format_status")]
             return RefinementRecommendation(
                 source_tag=source_tag,
@@ -1324,6 +1371,25 @@ def _proposal_target(
     )
 
 
+def _is_trigger_record(
+    repo: MergedTagReader | None,
+    data: Mapping[str, Any],
+    status: Mapping[str, Any],
+    tag_id: int,
+) -> bool:
+    """行の type 名、または repo の全 format status からトリガーワードかを判定する (LoRAIro #1747)。"""
+    for value in (status.get("type_name"), data.get("type_name")):
+        if isinstance(value, str) and value.lower() == TRIGGER_TAG_TYPE_NAME:
+            return True
+    format_statuses = data.get("format_statuses") or {}
+    if isinstance(format_statuses, Mapping):
+        for format_status in format_statuses.values():
+            value = format_status.get("type_name") if isinstance(format_status, Mapping) else None
+            if isinstance(value, str) and value.lower() == TRIGGER_TAG_TYPE_NAME:
+                return True
+    return is_trigger_tag(repo, tag_id)
+
+
 def recommend_tag_record_refinement(
     row: TagSearchRow | TagRecordPublic | Mapping[str, Any],
     *,
@@ -1349,12 +1415,21 @@ def recommend_tag_record_refinement(
     status = _format_status(data, resolved_format_name, resolved_format_id)
     repo_status = _repo_tag_status(repo, target_tag_id, resolved_format_id)
     has_explicit_format_statuses = "format_statuses" in data
+    # トリガーワード判定は DB 参照を伴うため、除外対象の理由が付く場合だけ 1 回評価する。
+    trigger_cache: list[bool] = []
+
+    def is_trigger() -> bool:
+        if not trigger_cache:
+            trigger_cache.append(_is_trigger_record(repo, data, status, target_tag_id))
+        return trigger_cache[0]
+
     if (
         resolved_format_name != "unknown"
         and repo_status is None
         and not status
         and has_explicit_format_statuses
         and (resolved_format_id is not None or bool(data.get("format_statuses") or {}))
+        and not is_trigger()
     ):
         missing_status_reasons = [_refinement_reason("missing_format_status")]
         missing_status_suggestions = [RefinementSuggestion(kind="review_only")]
@@ -1399,7 +1474,7 @@ def recommend_tag_record_refinement(
         suggestions.append(RefinementSuggestion(kind="review_only"))
 
     unknown_type = type_name == "unknown" or (type_id == 0 and not type_name)
-    if unknown_type:
+    if unknown_type and not is_trigger():
         add_reason("unknown_type")
         suggestions.append(RefinementSuggestion(kind="review_only"))
 
